@@ -1,0 +1,15 @@
+// c:\Users\ADMIN\Downloads\ForTunoShop\src\main.tsx
+// Language: TypeScript (React 19) | Runtime: WebView2 | Target: Application Entrypoint
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import './styles.css';
+import { I18nProvider } from './lib/i18n';
+import { App } from './App';
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <I18nProvider>
+      <App />
+    </I18nProvider>
+  </React.StrictMode>,
+);

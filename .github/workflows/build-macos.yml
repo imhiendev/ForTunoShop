@@ -1,0 +1,56 @@
+# c:\Users\ADMIN\Downloads\ForTunoShop\.github\workflows\build-macos.yml
+# Language: YAML | Runtime: GitHub Actions (macos-latest) | Target: Universal macOS (.dmg) for Apple Silicon + Intel
+name: Build macOS Universal
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust toolchains (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Universal macOS .dmg and .app
+        run: npx tauri build --target universal-apple-darwin --bundles dmg,app
+
+      - name: Package Google Drive ZIP with Vietnamese/English macOS Guide
+        run: |
+          mkdir -p release-macos/TunoShop-Sniper-macOS
+          DMG_FILE=$(ls src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)
+          cp "$DMG_FILE" "release-macos/TunoShop-Sniper-macOS/TunoShop-Sniper-Universal.dmg"
+          cp scripts/README-MACOS.txt "release-macos/TunoShop-Sniper-macOS/README-MACOS.txt"
+          (cd release-macos && zip -r ../TunoShop-Sniper-macOS-Universal.zip TunoShop-Sniper-macOS)
+
+      - name: Upload macOS ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TunoShop-Sniper-macOS-Universal
+          path: TunoShop-Sniper-macOS-Universal.zip
+          retention-days: 30

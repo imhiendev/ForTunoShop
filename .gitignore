@@ -1,0 +1,7 @@
+node_modules/
+dist/
+src-tauri/target/
+*.log
+*.zip
+release-macos/
+.DS_Store
