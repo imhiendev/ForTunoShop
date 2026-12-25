@@ -215,6 +215,39 @@ pub fn export_order_to_dir(order: &OrderRecord, dir: &Path) -> Result<PathBuf, S
     Ok(path)
 }
 
+pub fn export_session_to_dir(
+    session_id: &str,
+    label: &str,
+    orders: &[OrderRecord],
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    let mut lines: Vec<&str> = Vec::new();
+    for o in orders {
+        for item in &o.items {
+            lines.push(item.as_str());
+        }
+    }
+    if lines.is_empty() {
+        return Err("Phiên snipe chưa có dữ liệu items để xuất.".to_string());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Không tạo được thư mục xuất file: {e}"))?;
+    let safe_label = sanitize_filename(label);
+    let short_sid: String = session_id.chars().take(8).collect();
+    let filename = format!("snipe_{safe_label}_{short_sid}.txt");
+    let path = dir.join(filename);
+    let content = format!("{}\n", lines.join("\n"));
+    let tmp = dir.join(format!(".snipe_{short_sid}_{}.tmp", Uuid::new_v4().simple()));
+    if std::fs::write(&tmp, content.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, &path).is_ok() {
+            return Ok(path);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&path, content.as_bytes())
+        .map_err(|e| format!("Ghi file gom phiên thất bại: {e}"))?;
+    Ok(path)
+}
+
 pub fn export_orders_to_path(orders: &[OrderRecord], path: &Path, format: &str) -> Result<usize, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -572,20 +605,48 @@ async fn handle_sse_frame(
                     let rt_c = rt.clone();
                     tokio::spawn(async move {
                         if let Ok(mut ord) = rt_c.client.get_order(&ev.order_id, true).await {
-                            let existing_export = db_c.get_order_exported_path(&ord.id).ok().flatten();
+                            let (existing_export, existing_sid, existing_tid) =
+                                db_c.get_order_local_meta(&ord.id).unwrap_or((None, None, None));
+                            ord.snipe_session_id = existing_sid;
+                            ord.snipe_task_id = existing_tid;
                             if existing_export.is_some() {
                                 ord.exported_path = existing_export;
-                            } else {
+                            }
+                            let _ = db_c.upsert_orders(&rt_c.profile_id, &[ord.clone()]);
+
+                            // Skip single-order export while an in-flight sniper task for this product is finishing
+                            let sniper_inflight = {
+                                let inflight = rt_c.buying_tasks.lock().await;
+                                if inflight.is_empty() {
+                                    false
+                                } else {
+                                    let tasks = rt_c.tasks.read().await;
+                                    tasks.iter().any(|t| t.product_id == ord.product_id && inflight.contains(&t.id))
+                                }
+                            };
+
+                            if !sniper_inflight && ord.status == "delivered" && !ord.items.is_empty() {
                                 let cfg = settings_c.read().await.clone();
-                                if cfg.auto_export_enabled && ord.status == "delivered" && !ord.items.is_empty() {
+                                if cfg.auto_export_enabled {
                                     if let Some(dir) = cfg.auto_export_dir.as_deref().filter(|s| !s.trim().is_empty()) {
-                                        if let Ok(saved) = export_order_to_dir(&ord, Path::new(dir)) {
-                                            ord.exported_path = Some(saved.to_string_lossy().to_string());
+                                        if let Some(ref sid) = ord.snipe_session_id {
+                                            if let Ok(sess_orders) = db_c.list_orders_by_snipe_session(&rt_c.profile_id, sid) {
+                                                if let Ok(saved) = export_session_to_dir(sid, &ord.product_name, &sess_orders, Path::new(dir)) {
+                                                    let ps = saved.to_string_lossy().to_string();
+                                                    let _ = db_c.set_session_exported_path(&rt_c.profile_id, sid, &ps);
+                                                    ord.exported_path = Some(ps);
+                                                }
+                                            }
+                                        } else if ord.exported_path.is_none() {
+                                            if let Ok(saved) = export_order_to_dir(&ord, Path::new(dir)) {
+                                                let ps = saved.to_string_lossy().to_string();
+                                                let _ = db_c.set_order_exported_path(&ord.id, &ps);
+                                                ord.exported_path = Some(ps);
+                                            }
                                         }
                                     }
                                 }
                             }
-                            let _ = db_c.upsert_orders(&rt_c.profile_id, &[ord.clone()]);
                             let _ = app_c.emit("orders:updated", &ord);
                         }
                     });
@@ -688,17 +749,33 @@ async fn run_poll_and_reconcile_loop(
                         break;
                     };
                     if ord.status != "pending" && ord.status != "placing" && ord.status != "reconciling" {
-                        let existing_export = db.get_order_exported_path(&ord.id).ok().flatten();
+                        let (existing_export, existing_sid, existing_tid) =
+                            db.get_order_local_meta(&ord.id).unwrap_or((None, None, None));
+                        ord.snipe_session_id = existing_sid;
+                        ord.snipe_task_id = existing_tid;
                         if existing_export.is_some() {
                             ord.exported_path = existing_export;
-                        } else if cfg.auto_export_enabled && ord.status == "delivered" && !ord.items.is_empty() {
+                        }
+                        let _ = db.upsert_orders(&rt.profile_id, &[ord.clone()]);
+                        if cfg.auto_export_enabled && ord.status == "delivered" && !ord.items.is_empty() {
                             if let Some(dir) = cfg.auto_export_dir.as_deref().filter(|s| !s.trim().is_empty()) {
-                                if let Ok(saved) = export_order_to_dir(&ord, Path::new(dir)) {
-                                    ord.exported_path = Some(saved.to_string_lossy().to_string());
+                                if let Some(ref sid) = ord.snipe_session_id {
+                                    if let Ok(sess_orders) = db.list_orders_by_snipe_session(&rt.profile_id, sid) {
+                                        if let Ok(saved) = export_session_to_dir(sid, &ord.product_name, &sess_orders, Path::new(dir)) {
+                                            let ps = saved.to_string_lossy().to_string();
+                                            let _ = db.set_session_exported_path(&rt.profile_id, sid, &ps);
+                                            ord.exported_path = Some(ps);
+                                        }
+                                    }
+                                } else if ord.exported_path.is_none() {
+                                    if let Ok(saved) = export_order_to_dir(&ord, Path::new(dir)) {
+                                        let ps = saved.to_string_lossy().to_string();
+                                        let _ = db.set_order_exported_path(&ord.id, &ps);
+                                        ord.exported_path = Some(ps);
+                                    }
                                 }
                             }
                         }
-                        let _ = db.upsert_orders(&rt.profile_id, &[ord.clone()]);
                         let _ = app.emit("orders:updated", &ord);
                     }
                 }
@@ -878,14 +955,29 @@ pub fn evaluate_snipers(
 
             match res {
                 Ok((mut order, latency_ms)) => {
+                    let session_id = if task_c.session_id.trim().is_empty() {
+                        task_c.id.clone()
+                    } else {
+                        task_c.session_id.clone()
+                    };
+                    order.snipe_session_id = Some(session_id.clone());
+                    order.snipe_task_id = Some(task_c.id.clone());
+
+                    // Save tagged order first so session-merged export sees every order in this run
+                    let _ = db_c.upsert_orders(&rt_c.profile_id, &[order.clone()]);
+
                     let cfg = settings_c.read().await.clone();
                     let want_export = task_c.auto_export || cfg.auto_export_enabled;
                     let mut saved_path: Option<String> = None;
                     if want_export && order.status == "delivered" && !order.items.is_empty() {
                         if let Some(dir) = cfg.auto_export_dir.as_deref().filter(|s| !s.trim().is_empty()) {
-                            match export_order_to_dir(&order, Path::new(dir)) {
+                            let sess_orders = db_c
+                                .list_orders_by_snipe_session(&rt_c.profile_id, &session_id)
+                                .unwrap_or_else(|_| vec![order.clone()]);
+                            match export_session_to_dir(&session_id, &task_c.sku, &sess_orders, Path::new(dir)) {
                                 Ok(p) => {
                                     let ps = p.to_string_lossy().to_string();
+                                    let _ = db_c.set_session_exported_path(&rt_c.profile_id, &session_id, &ps);
                                     order.exported_path = Some(ps.clone());
                                     saved_path = Some(ps);
                                 }
@@ -895,7 +987,7 @@ pub fn evaluate_snipers(
                                         "warn",
                                         Some(task_c.id.clone()),
                                         Some(task_c.sku.clone()),
-                                        format!("Không tự lưu được file: {e}"),
+                                        format!("Không tự lưu được file phiên: {e}"),
                                         None,
                                     )
                                     .await;
@@ -904,7 +996,6 @@ pub fn evaluate_snipers(
                         }
                     }
 
-                    let _ = db_c.upsert_orders(&rt_c.profile_id, &[order.clone()]);
                     let _ = app_c.emit("orders:updated", &order);
 
                     // Optimistically update local balance immediately; SSE/poll will reconcile exact value
@@ -947,8 +1038,9 @@ pub fn evaluate_snipers(
                     }
 
                     let short_id: String = order.id.chars().take(8).collect();
+                    let short_sid: String = session_id.chars().take(6).collect();
                     let extra = saved_path
-                        .map(|p| format!(" · đã lưu {p}"))
+                        .map(|p| format!(" · đã gộp vào {p}"))
                         .unwrap_or_default();
                     rt_c.push_log(
                         &app_c,
@@ -956,7 +1048,7 @@ pub fn evaluate_snipers(
                         Some(task_c.id.clone()),
                         Some(task_c.sku.clone()),
                         format!(
-                            "CHỐT ĐƠN #{short_id}: {} x{} ({}₫) trong {latency_ms}ms{extra}",
+                            "CHỐT ĐƠN #{short_id} [phiên #{short_sid}]: {} x{} ({}₫) trong {latency_ms}ms{extra}",
                             task_c.sku, order.quantity, order.total
                         ),
                         Some(latency_ms),
@@ -1014,4 +1106,54 @@ pub fn evaluate_snipers(
         });
     }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_order(id: &str, items: &[&str]) -> OrderRecord {
+        OrderRecord {
+            id: id.into(),
+            product_id: "p1".into(),
+            product_name: "Muse Acc".into(),
+            user_id: "u1".into(),
+            quantity: items.len() as i64,
+            unit_price: "5000".into(),
+            total: (items.len() as i64 * 5000).to_string(),
+            discount_amount: "0".into(),
+            promo_code: None,
+            status: "delivered".into(),
+            deliver_by: None,
+            created_at: "2026-12-25T00:00:00Z".into(),
+            items: items.iter().map(|s| s.to_string()).collect(),
+            format: None,
+            cookie_format: None,
+            local_saved_at: Some(100),
+            exported_path: None,
+            snipe_session_id: Some("sess-abcdef12".into()),
+            snipe_task_id: Some("task-1".into()),
+        }
+    }
+
+    #[test]
+    fn export_session_merges_multiple_orders_into_single_file() {
+        let dir = std::env::temp_dir().join(format!("tunoshop_sess_exp_{}", Uuid::new_v4()));
+        let o1 = sample_order("ord-1", &["acc1|p1", "acc2|p2"]);
+        let o2 = sample_order("ord-2", &["acc3|p3"]);
+
+        let p1 = export_session_to_dir("sess-abcdef12", "MUSE-1", &[o1.clone()], &dir).expect("first write");
+        let p2 = export_session_to_dir("sess-abcdef12", "MUSE-1", &[o1, o2], &dir).expect("merged write");
+
+        assert_eq!(p1, p2);
+        assert_eq!(p2.file_name().unwrap().to_string_lossy(), "snipe_MUSE-1_sess-abc.txt");
+        let content = std::fs::read_to_string(&p2).expect("read merged");
+        assert_eq!(content, "acc1|p1\nacc2|p2\nacc3|p3\n");
+
+        // Ensure no leftover .tmp files in target dir
+        let count = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

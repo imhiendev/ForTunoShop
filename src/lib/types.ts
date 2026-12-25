@@ -144,6 +144,8 @@ export interface OrderRecord {
   cookieFormat?: string | null;
   localSavedAt?: number | null;
   exportedPath?: string | null;
+  snipeSessionId?: string | null;
+  snipeTaskId?: string | null;
 }
 
 export interface DepositRecord {
@@ -210,6 +212,7 @@ export interface SniperTask {
   lastTriggeredAt: number | null;
   attempts: number;
   ordersWon: number;
+  sessionId: string;
   createdAt: number;
 }
 

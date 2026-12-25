@@ -2,7 +2,9 @@
 // Language: TypeScript (React 19) | Runtime: WebView2 | Target: Auto-Snipe Task Manager & Millisecond Live Log
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Download,
   FolderOpen,
+  Layers,
   Pause,
   Play,
   Plus,
@@ -18,6 +20,7 @@ import { localizedFormatName, localizedProductName, useI18n } from '../lib/i18n'
 import type {
   AccountFormat,
   AppSettings,
+  OrderRecord,
   Product,
   SniperLogEntry,
   SniperTask,
@@ -27,6 +30,7 @@ interface Props {
   products: Product[];
   formats: AccountFormat[];
   museFormats: AccountFormat[];
+  orders: OrderRecord[];
   tasks: SniperTask[];
   logs: SniperLogEntry[];
   settings: AppSettings;
@@ -34,12 +38,15 @@ interface Props {
   onClearPreselected: () => void;
   onTasksChange: (tasks: SniperTask[]) => void;
   onSettingsChange: (settings: AppSettings) => void;
+  onOpenSessionInOrders: (sessionId: string) => void;
+  onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
 export const SniperTab: React.FC<Props> = ({
   products,
   formats,
   museFormats,
+  orders,
   tasks,
   logs,
   settings,
@@ -47,6 +54,8 @@ export const SniperTab: React.FC<Props> = ({
   onClearPreselected,
   onTasksChange,
   onSettingsChange,
+  onOpenSessionInOrders,
+  onToast,
 }) => {
   const { lang, t } = useI18n();
   const [productId, setProductId] = useState(preselectedProduct?.id || products[0]?.id || '');
@@ -167,6 +176,33 @@ export const SniperTab: React.FC<Props> = ({
     for (const p of products) m.set(p.id, p.stock);
     return m;
   }, [products]);
+
+  const sessionOrdersMap = useMemo(() => {
+    const m = new Map<string, OrderRecord[]>();
+    for (const o of orders) {
+      const sid = o.snipeSessionId?.trim();
+      if (!sid) continue;
+      const list = m.get(sid);
+      if (list) list.push(o);
+      else m.set(sid, [o]);
+    }
+    return m;
+  }, [orders]);
+
+  async function handleExportSession(task: SniperTask, sessOrders: OrderRecord[]) {
+    if (!sessOrders.length) return;
+    const shortSid = (task.sessionId || task.id).slice(0, 8);
+    const safeSku = task.sku.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'snipe';
+    const dest = await api.pickSaveFile(`snipe_${safeSku}_${shortSid}.txt`, 'txt');
+    if (!dest) return;
+    try {
+      const ids = sessOrders.map((o) => o.id);
+      const count = await api.exportOrdersFile(ids, dest, 'txt');
+      onToast(t('sniper.exportedSessionToast', { n: count, id: shortSid, path: dest }));
+    } catch (err) {
+      onToast(String(err), 'err');
+    }
+  }
 
   return (
     <div className="h-full grid grid-cols-12 gap-4 overflow-hidden">
@@ -415,6 +451,9 @@ export const SniperTab: React.FC<Props> = ({
               tasks.map((task) => {
                 const liveStock = productStockMap.get(task.productId) ?? 0;
                 const pct = Math.min(100, Math.round((task.boughtQty / Math.max(1, task.targetQty)) * 100));
+                const sessId = task.sessionId || task.id;
+                const sessOrders = sessionOrdersMap.get(sessId) || [];
+                const sessItemsCount = sessOrders.reduce((acc, o) => acc + o.items.length, 0);
                 const badgeClass =
                   task.status === 'buying'
                     ? 'badge-info'
@@ -475,10 +514,37 @@ export const SniperTab: React.FC<Props> = ({
                             </span>
                           )}
                           <span>{t('sniper.wonOrders', { n: task.ordersWon })}</span>
+                          <span className="text-[var(--soft)]">
+                            {t('sniper.sessionTag', { id: sessId.slice(0, 6) })}
+                          </span>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {sessOrders.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onOpenSessionInOrders(sessId)}
+                              className="btn btn-sm"
+                              title={t('sniper.viewSession')}
+                            >
+                              <Layers className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                              {t('sniper.viewSession')}
+                            </button>
+                            {sessItemsCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleExportSession(task, sessOrders)}
+                                className="btn btn-ghost btn-icon"
+                                title={t('sniper.downloadSession')}
+                                aria-label={t('sniper.downloadSession')}
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleToggle(task, false)}

@@ -395,6 +395,10 @@ pub struct OrderRecord {
     pub local_saved_at: Option<i64>,
     #[serde(default, rename = "exportedPath")]
     pub exported_path: Option<String>,
+    #[serde(default, rename = "snipeSessionId")]
+    pub snipe_session_id: Option<String>,
+    #[serde(default, rename = "snipeTaskId")]
+    pub snipe_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +506,8 @@ pub struct SniperTask {
     pub last_triggered_at: Option<i64>,
     pub attempts: u64,
     pub orders_won: u64,
+    #[serde(default)]
+    pub session_id: String,
     pub created_at: i64,
 }
 

@@ -8,8 +8,8 @@ mod types;
 
 use crate::db::LocalDb;
 use crate::engine::{
-    evaluate_snipers, export_order_to_dir, export_orders_to_path, start_session_workers,
-    SessionRuntime,
+    evaluate_snipers, export_order_to_dir, export_orders_to_path, export_session_to_dir,
+    start_session_workers, SessionRuntime,
 };
 use crate::http::{normalize_base_url, TunoClient};
 use crate::types::{
@@ -280,20 +280,34 @@ async fn refresh_single_order(
 ) -> Result<OrderRecord, String> {
     let sess = state.require_session().await?;
     let mut order = sess.client.get_order(&order_id, false).await.map_err(|e| e.message)?;
-    let existing_export = state.db.get_order_exported_path(&order.id).ok().flatten();
+    let (existing_export, existing_sid, existing_tid) =
+        state.db.get_order_local_meta(&order.id).unwrap_or((None, None, None));
+    order.snipe_session_id = existing_sid;
+    order.snipe_task_id = existing_tid;
     if existing_export.is_some() {
         order.exported_path = existing_export;
-    } else {
-        let cfg = state.settings.read().await.clone();
-        if cfg.auto_export_enabled && order.status == "delivered" && !order.items.is_empty() {
-            if let Some(dir) = cfg.auto_export_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+    }
+    state.db.upsert_orders(&sess.profile_id, &[order.clone()])?;
+    let cfg = state.settings.read().await.clone();
+    if cfg.auto_export_enabled && order.status == "delivered" && !order.items.is_empty() {
+        if let Some(dir) = cfg.auto_export_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(ref sid) = order.snipe_session_id {
+                if let Ok(sess_orders) = state.db.list_orders_by_snipe_session(&sess.profile_id, sid) {
+                    if let Ok(p) = export_session_to_dir(sid, &order.product_name, &sess_orders, Path::new(dir)) {
+                        let ps = p.to_string_lossy().to_string();
+                        let _ = state.db.set_session_exported_path(&sess.profile_id, sid, &ps);
+                        order.exported_path = Some(ps);
+                    }
+                }
+            } else if order.exported_path.is_none() {
                 if let Ok(p) = export_order_to_dir(&order, Path::new(dir)) {
-                    order.exported_path = Some(p.to_string_lossy().to_string());
+                    let ps = p.to_string_lossy().to_string();
+                    let _ = state.db.set_order_exported_path(&order.id, &ps);
+                    order.exported_path = Some(ps);
                 }
             }
         }
     }
-    state.db.upsert_orders(&sess.profile_id, &[order.clone()])?;
     let _ = app.emit("orders:updated", &order);
     Ok(order)
 }
@@ -306,13 +320,30 @@ async fn export_orders_file(
     format: String,
 ) -> Result<usize, String> {
     let sess = state.require_session().await?;
-    let orders = state.db.get_orders_by_ids(&sess.profile_id, &order_ids)?;
+    let mut orders = state.db.get_orders_by_ids(&sess.profile_id, &order_ids)?;
     if orders.is_empty() {
         return Err("Không tìm thấy đơn hàng nào để xuất.".to_string());
+    }
+    let first_sid = orders[0].snipe_session_id.clone();
+    let same_session = orders.len() > 1
+        && first_sid.is_some()
+        && orders
+            .iter()
+            .all(|o| o.snipe_session_id.as_deref() == first_sid.as_deref());
+    if same_session {
+        orders.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.local_saved_at.cmp(&b.local_saved_at))
+        });
     }
     let count = export_orders_to_path(&orders, Path::new(&dest_path), &format)?;
     if orders.len() == 1 {
         let _ = state.db.set_order_exported_path(&orders[0].id, &dest_path);
+    } else if same_session {
+        if let Some(sid) = first_sid.as_deref() {
+            let _ = state.db.set_session_exported_path(&sess.profile_id, sid, &dest_path);
+        }
     }
     Ok(count)
 }
@@ -354,6 +385,7 @@ async fn create_sniper_task(
         last_triggered_at: None,
         attempts: 0,
         orders_won: 0,
+        session_id: Uuid::new_v4().to_string(),
         created_at: Utc::now().timestamp_millis(),
     };
     state.db.upsert_sniper_task(&sess.profile_id, &task)?;
@@ -383,7 +415,8 @@ async fn toggle_sniper_task(
         let Some(t) = tasks.iter_mut().find(|x| x.id == task_id) else {
             return Err("Không tìm thấy tác vụ sniper.".to_string());
         };
-        if reset_progress.unwrap_or(false) {
+        let mut start_new_session = reset_progress.unwrap_or(false);
+        if start_new_session {
             t.bought_qty = 0;
             t.orders_won = 0;
             t.attempts = 0;
@@ -392,6 +425,12 @@ async fn toggle_sniper_task(
         t.enabled = enabled;
         if enabled && t.bought_qty >= t.target_qty {
             t.bought_qty = 0;
+            t.orders_won = 0;
+            t.attempts = 0;
+            start_new_session = true;
+        }
+        if start_new_session || t.session_id.trim().is_empty() {
+            t.session_id = Uuid::new_v4().to_string();
         }
         t.status = if enabled {
             "watching".to_string()

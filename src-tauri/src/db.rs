@@ -68,7 +68,9 @@ impl LocalDb {
                 format_json TEXT,
                 cookie_format TEXT,
                 local_saved_at INTEGER NOT NULL,
-                exported_path TEXT
+                exported_path TEXT,
+                snipe_session_id TEXT,
+                snipe_task_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_orders_profile_created ON orders(profile_id, created_at DESC);
 
@@ -94,6 +96,7 @@ impl LocalDb {
                 last_triggered_at INTEGER,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 orders_won INTEGER NOT NULL DEFAULT 0,
+                session_id TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sniper_profile ON sniper_tasks(profile_id, created_at DESC);
@@ -104,7 +107,41 @@ impl LocalDb {
             );
             "#,
         )
-        .map_err(|e| format!("SQLite migrate failed: {e}"))
+        .map_err(|e| format!("SQLite migrate failed: {e}"))?;
+
+        Self::ensure_column(&conn, "orders", "snipe_session_id", "TEXT")?;
+        Self::ensure_column(&conn, "orders", "snipe_task_id", "TEXT")?;
+        Self::ensure_column(&conn, "sniper_tasks", "session_id", "TEXT NOT NULL DEFAULT ''")?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_orders_snipe_session ON orders(profile_id, snipe_session_id)",
+            [],
+        )
+        .map_err(|e| format!("Create snipe session index failed: {e}"))?;
+        conn.execute(
+            "UPDATE sniper_tasks SET session_id = id WHERE session_id = ''",
+            [],
+        )
+        .map_err(|e| format!("Backfill sniper session_id failed: {e}"))?;
+        Ok(())
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| format!("Inspect table {table} failed: {e}"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("Read columns of {table} failed: {e}"))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )
+            .map_err(|e| format!("Add column {table}.{column} failed: {e}"))?;
+        }
+        Ok(())
     }
 
     pub fn upsert_profile(
@@ -235,9 +272,10 @@ impl LocalDb {
                     INSERT INTO orders(
                         id, profile_id, product_id, product_name, quantity, unit_price, total,
                         discount_amount, promo_code, status, deliver_by, created_at,
-                        items_json, format_json, cookie_format, local_saved_at, exported_path
+                        items_json, format_json, cookie_format, local_saved_at, exported_path,
+                        snipe_session_id, snipe_task_id
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                     ON CONFLICT(id) DO UPDATE SET
                         product_name = excluded.product_name,
                         status = excluded.status,
@@ -248,7 +286,9 @@ impl LocalDb {
                         END,
                         format_json = COALESCE(excluded.format_json, orders.format_json),
                         cookie_format = COALESCE(excluded.cookie_format, orders.cookie_format),
-                        exported_path = COALESCE(excluded.exported_path, orders.exported_path)
+                        exported_path = COALESCE(excluded.exported_path, orders.exported_path),
+                        snipe_session_id = COALESCE(excluded.snipe_session_id, orders.snipe_session_id),
+                        snipe_task_id = COALESCE(excluded.snipe_task_id, orders.snipe_task_id)
                     "#,
                 )
                 .map_err(|e| format!("Prepare upsert order failed: {e}"))?;
@@ -278,6 +318,8 @@ impl LocalDb {
                     o.cookie_format,
                     o.local_saved_at.unwrap_or(now),
                     o.exported_path,
+                    o.snipe_session_id,
+                    o.snipe_task_id,
                 ])
                 .map_err(|e| format!("Upsert order failed: {e}"))?;
             }
@@ -296,17 +338,42 @@ impl LocalDb {
         Ok(())
     }
 
-    pub fn get_order_exported_path(&self, order_id: &str) -> Result<Option<String>, String> {
+    pub fn set_session_exported_path(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        path: &str,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let val: Option<Option<String>> = conn
+        conn.execute(
+            "UPDATE orders SET exported_path = ?1 WHERE profile_id = ?2 AND snipe_session_id = ?3",
+            params![path, profile_id, session_id],
+        )
+        .map_err(|e| format!("Update session exported_path failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_order_local_meta(
+        &self,
+        order_id: &str,
+    ) -> Result<(Option<String>, Option<String>, Option<String>), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT exported_path FROM orders WHERE id = ?1",
+                "SELECT exported_path, snipe_session_id, snipe_task_id FROM orders WHERE id = ?1",
                 params![order_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(|e| format!("Query exported_path failed: {e}"))?;
-        Ok(val.flatten().filter(|s| !s.trim().is_empty()))
+            .map_err(|e| format!("Query order meta failed: {e}"))?;
+        Ok(match row {
+            Some((exp, sid, tid)) => (
+                exp.filter(|s| !s.trim().is_empty()),
+                sid.filter(|s| !s.trim().is_empty()),
+                tid.filter(|s| !s.trim().is_empty()),
+            ),
+            None => (None, None, None),
+        })
     }
 
     fn map_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OrderRecord> {
@@ -332,6 +399,8 @@ impl LocalDb {
             cookie_format: r.get(13)?,
             local_saved_at: r.get(14)?,
             exported_path: r.get(15)?,
+            snipe_session_id: r.get(16)?,
+            snipe_task_id: r.get(17)?,
         })
     }
 
@@ -342,7 +411,8 @@ impl LocalDb {
                 r#"
                 SELECT id, product_id, product_name, quantity, unit_price, total,
                        discount_amount, promo_code, status, deliver_by, created_at,
-                       items_json, format_json, cookie_format, local_saved_at, exported_path
+                       items_json, format_json, cookie_format, local_saved_at, exported_path,
+                       snipe_session_id, snipe_task_id
                 FROM orders
                 WHERE profile_id = ?1
                 ORDER BY created_at DESC, local_saved_at DESC
@@ -360,6 +430,35 @@ impl LocalDb {
         Ok(out)
     }
 
+    pub fn list_orders_by_snipe_session(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<OrderRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, product_id, product_name, quantity, unit_price, total,
+                       discount_amount, promo_code, status, deliver_by, created_at,
+                       items_json, format_json, cookie_format, local_saved_at, exported_path,
+                       snipe_session_id, snipe_task_id
+                FROM orders
+                WHERE profile_id = ?1 AND snipe_session_id = ?2
+                ORDER BY created_at ASC, local_saved_at ASC
+                "#,
+            )
+            .map_err(|e| format!("Query session orders failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![profile_id, session_id], Self::map_order_row)
+            .map_err(|e| format!("Map session orders failed: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Read session order row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
     pub fn get_orders_by_ids(&self, profile_id: &str, ids: &[String]) -> Result<Vec<OrderRecord>, String> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -372,7 +471,8 @@ impl LocalDb {
                 r#"
                 SELECT id, product_id, product_name, quantity, unit_price, total,
                        discount_amount, promo_code, status, deliver_by, created_at,
-                       items_json, format_json, cookie_format, local_saved_at, exported_path
+                       items_json, format_json, cookie_format, local_saved_at, exported_path,
+                       snipe_session_id, snipe_task_id
                 FROM orders
                 WHERE profile_id = ?1 AND id IN ({})
                 ORDER BY created_at DESC, local_saved_at DESC
@@ -414,15 +514,20 @@ impl LocalDb {
 
     pub fn upsert_sniper_task(&self, profile_id: &str, task: &SniperTask) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let sid = if task.session_id.trim().is_empty() {
+            task.id.as_str()
+        } else {
+            task.session_id.as_str()
+        };
         conn.execute(
             r#"
             INSERT INTO sniper_tasks(
                 id, profile_id, product_id, sku, product_name, enabled, target_qty, bought_qty,
                 batch_qty, min_stock, buy_available, max_unit_price, format_id, promo_code,
                 auto_export, stop_on_insufficient_balance, status, last_error,
-                last_triggered_at, attempts, orders_won, created_at
+                last_triggered_at, attempts, orders_won, session_id, created_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             ON CONFLICT(id) DO UPDATE SET
                 product_id = excluded.product_id,
                 sku = excluded.sku,
@@ -442,7 +547,8 @@ impl LocalDb {
                 last_error = excluded.last_error,
                 last_triggered_at = excluded.last_triggered_at,
                 attempts = excluded.attempts,
-                orders_won = excluded.orders_won
+                orders_won = excluded.orders_won,
+                session_id = excluded.session_id
             "#,
             params![
                 task.id,
@@ -466,6 +572,7 @@ impl LocalDb {
                 task.last_triggered_at,
                 task.attempts as i64,
                 task.orders_won as i64,
+                sid,
                 task.created_at,
             ],
         )
@@ -481,7 +588,7 @@ impl LocalDb {
                 SELECT id, product_id, sku, product_name, enabled, target_qty, bought_qty,
                        batch_qty, min_stock, buy_available, max_unit_price, format_id, promo_code,
                        auto_export, stop_on_insufficient_balance, status, last_error,
-                       last_triggered_at, attempts, orders_won, created_at
+                       last_triggered_at, attempts, orders_won, session_id, created_at
                 FROM sniper_tasks
                 WHERE profile_id = ?1
                 ORDER BY created_at DESC
@@ -490,8 +597,11 @@ impl LocalDb {
             .map_err(|e| format!("Query sniper tasks failed: {e}"))?;
         let rows = stmt
             .query_map(params![profile_id], |r| {
+                let id: String = r.get(0)?;
+                let raw_sid: String = r.get(20)?;
+                let session_id = if raw_sid.trim().is_empty() { id.clone() } else { raw_sid };
                 Ok(SniperTask {
-                    id: r.get(0)?,
+                    id,
                     product_id: r.get(1)?,
                     sku: r.get(2)?,
                     product_name: r.get(3)?,
@@ -511,7 +621,8 @@ impl LocalDb {
                     last_triggered_at: r.get(17)?,
                     attempts: r.get::<_, i64>(18)?.max(0) as u64,
                     orders_won: r.get::<_, i64>(19)?.max(0) as u64,
-                    created_at: r.get(20)?,
+                    session_id,
+                    created_at: r.get(21)?,
                 })
             })
             .map_err(|e| format!("Map sniper tasks failed: {e}"))?;
@@ -589,10 +700,12 @@ mod tests {
             cookie_format: None,
             local_saved_at: Some(100),
             exported_path: Some("C:\\Orders\\ord-1.txt".into()),
+            snipe_session_id: Some("sess-1".into()),
+            snipe_task_id: Some("task-1".into()),
         };
         db.upsert_orders("p1", &[ord]).expect("upsert initial");
 
-        // Re-upsert from SSE/server without exported_path and empty items must not clobber local archive
+        // Re-upsert from SSE/server without exported_path, snipe_session_id and empty items must not clobber local archive
         let server_echo = OrderRecord {
             id: "ord-1".into(),
             product_id: "prod-1".into(),
@@ -611,14 +724,67 @@ mod tests {
             cookie_format: None,
             local_saved_at: None,
             exported_path: None,
+            snipe_session_id: None,
+            snipe_task_id: None,
         };
         db.upsert_orders("p1", &[server_echo]).expect("upsert echo");
 
         let list = db.list_orders("p1", 10).expect("list");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].items, vec!["line1", "line2"]);
-        assert_eq!(db.get_order_exported_path("ord-1").unwrap().as_deref(), Some("C:\\Orders\\ord-1.txt"));
+        assert_eq!(list[0].snipe_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(list[0].snipe_task_id.as_deref(), Some("task-1"));
+        let (exp, sid, tid) = db.get_order_local_meta("ord-1").unwrap();
+        assert_eq!(exp.as_deref(), Some("C:\\Orders\\ord-1.txt"));
+        assert_eq!(sid.as_deref(), Some("sess-1"));
+        assert_eq!(tid.as_deref(), Some("task-1"));
 
+        let by_sess = db.list_orders_by_snipe_session("p1", "sess-1").expect("by sess");
+        assert_eq!(by_sess.len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_db_without_snipe_session_columns() {
+        let dir = std::env::temp_dir().join(format!("tunoshop_legacy_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).expect("open raw");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE orders (
+                    id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, product_id TEXT NOT NULL,
+                    product_name TEXT NOT NULL, quantity INTEGER NOT NULL, unit_price TEXT NOT NULL,
+                    total TEXT NOT NULL, discount_amount TEXT NOT NULL DEFAULT '0', promo_code TEXT,
+                    status TEXT NOT NULL DEFAULT 'delivered', deliver_by TEXT, created_at TEXT NOT NULL,
+                    items_json TEXT NOT NULL DEFAULT '[]', format_json TEXT, cookie_format TEXT,
+                    local_saved_at INTEGER NOT NULL, exported_path TEXT
+                );
+                CREATE TABLE sniper_tasks (
+                    id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, product_id TEXT NOT NULL,
+                    sku TEXT NOT NULL, product_name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+                    target_qty INTEGER NOT NULL, bought_qty INTEGER NOT NULL DEFAULT 0,
+                    batch_qty INTEGER NOT NULL, min_stock INTEGER NOT NULL DEFAULT 1,
+                    buy_available INTEGER NOT NULL DEFAULT 1, max_unit_price INTEGER,
+                    format_id TEXT, promo_code TEXT, auto_export INTEGER NOT NULL DEFAULT 1,
+                    stop_on_insufficient_balance INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'idle', last_error TEXT, last_triggered_at INTEGER,
+                    attempts INTEGER NOT NULL DEFAULT 0, orders_won INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO sniper_tasks(id, profile_id, product_id, sku, product_name, target_qty, batch_qty, created_at)
+                VALUES ('t-old', 'p1', 'prod-1', 'SKU1', 'Prod 1', 10, 5, 100);
+                "#,
+            )
+            .expect("seed legacy");
+        }
+        let db = LocalDb::open(&db_path).expect("migrate legacy db");
+        let tasks = db.list_sniper_tasks("p1").expect("list migrated tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].session_id, "t-old");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

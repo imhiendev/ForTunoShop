@@ -70,6 +70,7 @@ export const App: React.FC = () => {
   const [renderedTab, setRenderedTab] = useState<ActiveTab>('shop');
   const [tabPending, startTabTransition] = useTransition();
   const [preselectedSnipe, setPreselectedSnipe] = useState<Product | null>(null);
+  const [focusOrderSessionId, setFocusOrderSessionId] = useState<string | null>(null);
 
   const handleTabChange = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
@@ -144,8 +145,16 @@ export const App: React.FC = () => {
         setOrders((prev) => {
           const idx = prev.findIndex((x) => x.id === ord.id);
           if (idx === -1) return [ord, ...prev];
+          const existing = prev[idx];
+          const merged: OrderRecord = {
+            ...ord,
+            items: ord.items.length > 0 ? ord.items : existing.items,
+            exportedPath: ord.exportedPath ?? existing.exportedPath,
+            snipeSessionId: ord.snipeSessionId ?? existing.snipeSessionId,
+            snipeTaskId: ord.snipeTaskId ?? existing.snipeTaskId,
+          };
           const copy = [...prev];
-          copy[idx] = ord;
+          copy[idx] = merged;
           return copy;
         });
       });
@@ -309,6 +318,7 @@ export const App: React.FC = () => {
             products={products}
             formats={formats}
             museFormats={museFormats}
+            orders={orders}
             tasks={tasks}
             logs={logs}
             settings={settings}
@@ -316,6 +326,11 @@ export const App: React.FC = () => {
             onClearPreselected={() => setPreselectedSnipe(null)}
             onTasksChange={setTasks}
             onSettingsChange={setSettings}
+            onOpenSessionInOrders={(sid) => {
+              setFocusOrderSessionId(sid);
+              handleTabChange('orders');
+            }}
+            onToast={showToast}
           />
         )}
 
@@ -323,9 +338,23 @@ export const App: React.FC = () => {
           <OrdersTab
             orders={orders}
             settings={settings}
+            focusSessionId={focusOrderSessionId}
+            onClearFocusSession={() => setFocusOrderSessionId(null)}
             onOrdersSynced={setOrders}
             onSingleOrderUpdated={(ord) =>
-              setOrders((prev) => prev.map((o) => (o.id === ord.id ? ord : o)))
+              setOrders((prev) =>
+                prev.map((o) =>
+                  o.id === ord.id
+                    ? {
+                        ...ord,
+                        items: ord.items.length > 0 ? ord.items : o.items,
+                        exportedPath: ord.exportedPath ?? o.exportedPath,
+                        snipeSessionId: ord.snipeSessionId ?? o.snipeSessionId,
+                        snipeTaskId: ord.snipeTaskId ?? o.snipeTaskId,
+                      }
+                    : o,
+                ),
+              )
             }
             onSettingsChange={setSettings}
             onToast={showToast}
